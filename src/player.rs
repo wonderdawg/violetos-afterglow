@@ -414,6 +414,7 @@ fn decode_segment_into_queue(
 
     let mut split_off: usize = 0;
     let mut first_v_pts: Option<i64> = None;
+    let mut last_v_pts: i64 = 0;
     let mut got_video = false;
 
     let mut ptr: *const u8 = std::ptr::null();
@@ -422,6 +423,7 @@ fn decode_segment_into_queue(
     let mut h: libc::c_int = 0;
     let mut pts: i64 = 0;
 
+    let mut muxed_audio: VecDeque<(i64, Vec<u8>)> = VecDeque::new();
     let mut pending_audio: Vec<Vec<u8>> = Vec::new();
     let mut last_media_ms: u64 = seg_start_ms as u64;
 
@@ -435,17 +437,33 @@ fn decode_segment_into_queue(
         }
         if kind == 2 && !ptr.is_null() && len > 0 {
             let chunk = unsafe { std::slice::from_raw_parts(ptr, len as usize) };
-            pending_audio.push(chunk.to_vec());
+            muxed_audio.push_back((pts, chunk.to_vec()));
         } else if kind == 1 && !ptr.is_null() && w > 0 && h > 0 {
             got_video = true;
             let base = *first_v_pts.get_or_insert(pts);
+            last_v_pts = pts;
             let rel_ms = (pts - base).max(0) as u64;
             let media_ms = (seg_start_ms as u64).saturating_add(rel_ms.min(seg_dur_ms as u64));
             last_media_ms = media_ms;
 
+            // Drain only muxed audio chunks whose PTS matches this video frame
+            // (prevents 4-thread H.264 pipeline latency from pushing audio ahead of video).
+            while let Some(&(a_pts, _)) = muxed_audio.front() {
+                if a_pts < base - 100 {
+                    // Drop pre-roll audio significantly before the first video frame.
+                    muxed_audio.pop_front();
+                } else if a_pts <= pts + 40 {
+                    if let Some((_, pcm)) = muxed_audio.pop_front() {
+                        pending_audio.push(pcm);
+                    }
+                } else {
+                    break;
+                }
+            }
+
             // Attach split-track audio chunk for this video frame
             if !split_pcm.is_empty() {
-                let target_bytes = (((rel_ms + 80) * 192) as usize) & !3;
+                let target_bytes = (((rel_ms + 30) * 192) as usize) & !3;
                 let end = target_bytes.min(split_pcm.len());
                 if end > split_off {
                     pending_audio.push(split_pcm[split_off..end].to_vec());
@@ -486,6 +504,12 @@ fn decode_segment_into_queue(
         }
     }
 
+    // Drain any remaining muxed audio belonging to this segment's tail
+    while let Some((a_pts, pcm)) = muxed_audio.pop_front() {
+        if !got_video || a_pts <= last_v_pts + 80 {
+            pending_audio.push(pcm);
+        }
+    }
     if !split_pcm.is_empty() && split_off < split_pcm.len() && !cancel.load(Relaxed) {
         pending_audio.push(split_pcm[split_off..].to_vec());
     }
@@ -701,21 +725,28 @@ fn run_player(
             let cancel = Arc::new(AtomicBool::new(false));
             // 8 full decoded 854x480 video frames (~0.33s smooth jitter buffer, ~13 MiB RAM)
             let (item_tx, item_rx) = mpsc::sync_channel::<DecodedFrame>(8);
-            // Dedicated audio writer thread with 64-chunk (~1.5s) PCM queue so audio
-            // NEVER drops on WouldBlock and NEVER stalls video pacing!
-            let (audio_tx, audio_rx) = mpsc::sync_channel::<Vec<u8>>(64);
+            // Dedicated audio writer thread with 24-chunk PCM queue + master audio clock.
+            // VioletOS's /dev/violet/audio ring buffer holds 16,384 stereo frames at 48 kHz
+            // (~341 ms), so once write_audio_reliable returns, the speaker is playing ~320 ms
+            // behind the written audio end timestamp. Video paces directly to this clock!
+            const AUDIO_HW_LATENCY_MS: u64 = 320;
+            let (audio_tx, audio_rx) = mpsc::sync_channel::<(u64, Vec<u8>)>(24);
+            let audio_clock: Arc<Mutex<Option<(u64, Instant)>>> = Arc::new(Mutex::new(None));
+            let a_clock = audio_clock.clone();
             let a_cancel = cancel.clone();
             let a_paused = paused.clone();
             let a_boost = audio_boost.clone();
             let mut a_dev_moved = audio_dev.take();
             let audio_handle = thread::spawn(move || {
+                let mut total_written_ms: u64 = 0;
                 while !a_cancel.load(Relaxed) {
                     if a_paused.load(Relaxed) {
                         thread::sleep(Duration::from_millis(20));
                         continue;
                     }
                     match audio_rx.recv_timeout(Duration::from_millis(30)) {
-                        Ok(pcm) => {
+                        Ok((chunk_ms, pcm)) => {
+                            let chunk_dur_ms = (pcm.len() as u64) / 192;
                             write_audio_reliable(
                                 &mut a_dev_moved,
                                 &pcm,
@@ -723,6 +754,13 @@ fn run_player(
                                 &a_cancel,
                                 &a_paused,
                             );
+                            total_written_ms = total_written_ms.saturating_add(chunk_dur_ms);
+                            // Estimate live ring fill (ramps from 0 up to 320 ms on start)
+                            let hw_lat = total_written_ms.min(AUDIO_HW_LATENCY_MS);
+                            let speaker_ms = chunk_ms.saturating_add(chunk_dur_ms).saturating_sub(hw_lat);
+                            if let Ok(mut ck) = a_clock.lock() {
+                                *ck = Some((speaker_ms, Instant::now()));
+                            }
                         }
                         Err(RecvTimeoutError::Timeout) => continue,
                         Err(RecvTimeoutError::Disconnected) => break,
@@ -784,7 +822,13 @@ fn run_player(
                     }
                     let pause_start = Instant::now();
                     thread::sleep(Duration::from_millis(25));
-                    av_clock.advance_pause(pause_start.elapsed());
+                    let dt = pause_start.elapsed();
+                    av_clock.advance_pause(dt);
+                    if let Ok(mut ck) = audio_clock.lock() {
+                        if let Some((_, at)) = ck.as_mut() {
+                            *at += dt;
+                        }
+                    }
                 }
                 if stop.load(Relaxed)
                     || seek_target_ms.load(Relaxed) >= 0
@@ -795,11 +839,11 @@ fn run_player(
 
                 match item_rx.recv_timeout(Duration::from_millis(25)) {
                     Ok(item) => {
+                        let media_ms = item.media_ms;
                         for pcm in item.audio {
-                            let _ = audio_tx.try_send(pcm);
+                            let _ = audio_tx.try_send((media_ms, pcm));
                         }
                         if let Some(frame) = item.frame {
-                            let media_ms = item.media_ms;
                             played_any_frame = true;
                             position_ms.store(media_ms as u32, Relaxed);
 
@@ -811,11 +855,41 @@ fn run_player(
                                 _ => {}
                             }
 
-                            // Pace video cleanly to continuous A/V clock
-                            if let Some(now_m) = av_clock.now_media_ms() {
-                                if media_ms > now_m + 2 {
-                                    let wait = (media_ms - now_m).min(100);
-                                    thread::sleep(Duration::from_millis(wait));
+                            // Pace video directly to the Master Audio Clock (the speaker's
+                            // actual playback position after VioletOS's 341 ms PCM ring),
+                            // falling back to wall-clock AvClock when silent.
+                            loop {
+                                if stop.load(Relaxed)
+                                    || paused.load(Relaxed)
+                                    || seek_target_ms.load(Relaxed) >= 0
+                                    || server_switch.load(Relaxed) >= 0
+                                {
+                                    break;
+                                }
+                                let master_ms = audio_clock
+                                    .lock()
+                                    .ok()
+                                    .and_then(|ck| {
+                                        ck.and_then(|(ms, at)| {
+                                            let el = at.elapsed().as_millis() as u64;
+                                            if el < 600 {
+                                                Some(ms.saturating_add(el))
+                                            } else {
+                                                None
+                                            }
+                                        })
+                                    })
+                                    .or_else(|| av_clock.now_media_ms());
+                                match master_ms {
+                                    Some(now_m) if media_ms > now_m + 4 => {
+                                        let diff = media_ms - now_m;
+                                        if diff > 1500 {
+                                            // Discontinuity (seek/segment jump); don't stall
+                                            break;
+                                        }
+                                        thread::sleep(Duration::from_millis(diff.min(20)));
+                                    }
+                                    _ => break,
                                 }
                             }
 

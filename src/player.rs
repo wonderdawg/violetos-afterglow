@@ -249,10 +249,10 @@ fn spawn_decode_session(
     audio_tx: SyncSender<(u64, Vec<u8>)>,
 ) -> thread::JoinHandle<bool> {
     thread::spawn(move || {
-        // Single sequential prefetcher thread with 2-segment lookahead buffer.
+        // Single sequential prefetcher thread with 3-segment lookahead buffer (~12-18s).
         // Uses AT MOST 1 TCP socket at a time so VioletOS's global socket pool
         // never hits EMFILE (os error 24) and the Mac Agent relay stays healthy.
-        let (fetch_tx, fetch_rx) = mpsc::sync_channel::<FetchedSeg>(1);
+        let (fetch_tx, fetch_rx) = mpsc::sync_channel::<FetchedSeg>(3);
         let f_video = hls_video.clone();
         let f_audio = hls_audio;
         let f_cancel = cancel.clone();
@@ -722,13 +722,13 @@ fn run_player(
 
         let mut seg_idx = find_segment(&hls_res.video, start_ms);
         let mut played_any_frame = false;
-        let free_px: Arc<Mutex<Vec<Vec<u32>>>> = Arc::new(Mutex::new(Vec::with_capacity(8)));
+        let free_px: Arc<Mutex<Vec<Vec<u32>>>> = Arc::new(Mutex::new(Vec::with_capacity(12)));
 
         // Outer session loop: restarts the background decoder & audio threads on seek
         'session_loop: while !stop.load(Relaxed) {
             let cancel = Arc::new(AtomicBool::new(false));
-            // 8 full decoded 854x480 video frames (~0.33s smooth jitter buffer, ~13 MiB RAM)
-            let (item_tx, item_rx) = mpsc::sync_channel::<DecodedFrame>(8);
+            // 12 full decoded 854x480 video frames (~0.50s smooth jitter buffer, ~19 MiB RAM)
+            let (item_tx, item_rx) = mpsc::sync_channel::<DecodedFrame>(12);
             // Dedicated audio writer thread with 24-chunk PCM queue + master audio clock.
             // VioletOS's /dev/violet/audio ring buffer holds 16,384 stereo frames at 48 kHz
             // (~341 ms), so once write_audio_reliable returns, the speaker is playing ~320 ms
@@ -903,7 +903,7 @@ fn run_player(
                             if let Some(old) = old_frame {
                                 if let Ok(reused) = Arc::try_unwrap(old.px) {
                                     let mut pool = free_px.lock().unwrap();
-                                    if pool.len() < 8 {
+                                    if pool.len() < 12 {
                                         pool.push(reused);
                                     }
                                 }

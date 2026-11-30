@@ -252,7 +252,7 @@ fn spawn_decode_session(
         // Single sequential prefetcher thread with 2-segment lookahead buffer.
         // Uses AT MOST 1 TCP socket at a time so VioletOS's global socket pool
         // never hits EMFILE (os error 24) and the Mac Agent relay stays healthy.
-        let (fetch_tx, fetch_rx) = mpsc::sync_channel::<FetchedSeg>(2);
+        let (fetch_tx, fetch_rx) = mpsc::sync_channel::<FetchedSeg>(1);
         let f_video = hls_video.clone();
         let f_audio = hls_audio;
         let f_cancel = cancel.clone();
@@ -694,13 +694,13 @@ fn run_player(
 
         let mut seg_idx = find_segment(&hls_res.video, start_ms);
         let mut played_any_frame = false;
-        let free_px: Arc<Mutex<Vec<Vec<u32>>>> = Arc::new(Mutex::new(Vec::with_capacity(18)));
+        let free_px: Arc<Mutex<Vec<Vec<u32>>>> = Arc::new(Mutex::new(Vec::with_capacity(8)));
 
         // Outer session loop: restarts the background decoder & audio threads on seek
         'session_loop: while !stop.load(Relaxed) {
             let cancel = Arc::new(AtomicBool::new(false));
-            // 20 FULL decoded video frames (~0.83s pure video lookahead!) with paired lip-synced audio
-            let (item_tx, item_rx) = mpsc::sync_channel::<DecodedFrame>(20);
+            // 8 full decoded 854x480 video frames (~0.33s smooth jitter buffer, ~13 MiB RAM)
+            let (item_tx, item_rx) = mpsc::sync_channel::<DecodedFrame>(8);
             // Dedicated audio writer thread with 64-chunk (~1.5s) PCM queue so audio
             // NEVER drops on WouldBlock and NEVER stalls video pacing!
             let (audio_tx, audio_rx) = mpsc::sync_channel::<Vec<u8>>(64);
@@ -830,7 +830,7 @@ fn run_player(
                             if let Some(old) = old_frame {
                                 if let Ok(reused) = Arc::try_unwrap(old.px) {
                                     let mut pool = free_px.lock().unwrap();
-                                    if pool.len() < 22 {
+                                    if pool.len() < 8 {
                                         pool.push(reused);
                                     }
                                 }

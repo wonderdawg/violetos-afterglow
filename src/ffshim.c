@@ -219,7 +219,7 @@ FfSegment *ff_open_mem(const uint8_t *data, size_t size, int want_video, int wan
     if (!s) return NULL;
     s->v_idx = -1;
     s->a_idx = -1;
-    s->dst_w = max_w > 640 ? 640 : max_w;
+    s->dst_w = max_w > 1280 ? 1280 : max_w;
     s->dst_h = max_h;
     s->reader.data = data;
     s->reader.size = size;

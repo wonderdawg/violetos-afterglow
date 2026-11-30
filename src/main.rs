@@ -316,6 +316,7 @@ impl App {
     }
 
     fn start_playback(&mut self, media: Media, path: String, label: String, from_start: bool) {
+        self.images.clear();
         let start_secs = if from_start {
             0
         } else {

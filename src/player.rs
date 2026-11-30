@@ -1185,23 +1185,30 @@ fn write_audio_reliable(
     if pcm.is_empty() {
         return;
     }
-    let gain_num: i32 = if boost { 300 } else { 175 };
-    let mut boosted = Vec::with_capacity(pcm.len());
-    for ch in pcm.chunks_exact(2) {
-        let s = i16::from_le_bytes([ch[0], ch[1]]) as i32;
-        let x = (s * gain_num) / 100;
-        let y = if x > 24000 {
-            let over = x - 24000;
-            24000 + (over * 8767) / (over + 8767)
-        } else if x < -24000 {
-            let over = -x - 24000;
-            -(24000 + (over * 8767) / (over + 8767))
-        } else {
-            x
-        };
-        boosted.extend_from_slice(&(y.clamp(i16::MIN as i32, i16::MAX as i32) as i16).to_le_bytes());
-    }
-    let slice: &[u8] = &boosted;
+    // Unity gain (1.0x) by default for clean, undistorted audio on headphones
+    // and the calibrated FS1603S speaker; optional Boost adds gentle +3.5 dB.
+    let gain_num: i32 = if boost { 150 } else { 100 };
+    let mut boosted = Vec::new();
+    let slice: &[u8] = if gain_num == 100 {
+        pcm
+    } else {
+        boosted.reserve(pcm.len());
+        for ch in pcm.chunks_exact(2) {
+            let s = i16::from_le_bytes([ch[0], ch[1]]) as i32;
+            let x = (s * gain_num) / 100;
+            let y = if x > 28000 {
+                let over = x - 28000;
+                28000 + (over * 4767) / (over + 4767)
+            } else if x < -28000 {
+                let over = -x - 28000;
+                -(28000 + (over * 4767) / (over + 4767))
+            } else {
+                x
+            };
+            boosted.extend_from_slice(&(y.clamp(i16::MIN as i32, i16::MAX as i32) as i16).to_le_bytes());
+        }
+        &boosted
+    };
     let mut off = 0;
     while off < slice.len() && !cancel.load(Relaxed) {
         if paused.load(Relaxed) {

@@ -234,7 +234,6 @@ impl AvClock {
 struct DecodedFrame {
     media_ms: u64,
     frame: Option<VideoFrame>,
-    audio: Vec<Vec<u8>>,
 }
 
 fn spawn_decode_session(
@@ -247,6 +246,7 @@ fn spawn_decode_session(
     cancel: Arc<AtomicBool>,
     free_px: Arc<Mutex<Vec<Vec<u32>>>>,
     tx: SyncSender<DecodedFrame>,
+    audio_tx: SyncSender<(u64, Vec<u8>)>,
 ) -> thread::JoinHandle<bool> {
     thread::spawn(move || {
         // Single sequential prefetcher thread with 2-segment lookahead buffer.
@@ -369,6 +369,7 @@ fn spawn_decode_session(
                 &cancel,
                 &free_px,
                 &tx,
+                &audio_tx,
             );
             if ok {
                 played_any = true;
@@ -393,6 +394,7 @@ fn decode_segment_into_queue(
     cancel: &Arc<AtomicBool>,
     free_px: &Arc<Mutex<Vec<Vec<u32>>>>,
     tx: &SyncSender<DecodedFrame>,
+    audio_tx: &SyncSender<(u64, Vec<u8>)>,
 ) -> bool {
     #[cfg(target_arch = "aarch64")]
     let (dec_w, dec_h) = (854, 480);
@@ -490,12 +492,16 @@ fn decode_segment_into_queue(
                 h: h as usize,
                 px: Arc::new(px),
             };
-            let audio = std::mem::take(&mut pending_audio);
+            // Push PTS-aligned audio to the dedicated audio writer IMMEDIATELY so
+            // VioletOS's 341 ms PCM ring fills in parallel with the 8-frame (~333 ms)
+            // video queue — keeping speaker playback locked to video presentation!
+            for pcm in pending_audio.drain(..) {
+                let _ = audio_tx.try_send((media_ms, pcm));
+            }
             if tx
                 .send(DecodedFrame {
                     media_ms,
                     frame: Some(frame),
-                    audio,
                 })
                 .is_err()
             {
@@ -513,12 +519,10 @@ fn decode_segment_into_queue(
     if !split_pcm.is_empty() && split_off < split_pcm.len() && !cancel.load(Relaxed) {
         pending_audio.push(split_pcm[split_off..].to_vec());
     }
-    if !pending_audio.is_empty() && !cancel.load(Relaxed) {
-        let _ = tx.send(DecodedFrame {
-            media_ms: last_media_ms,
-            frame: None,
-            audio: pending_audio,
-        });
+    if !cancel.load(Relaxed) {
+        for pcm in pending_audio.drain(..) {
+            let _ = audio_tx.try_send((last_media_ms, pcm));
+        }
     }
 
     unsafe { ff_close(seg) };
@@ -730,7 +734,7 @@ fn run_player(
             // (~341 ms), so once write_audio_reliable returns, the speaker is playing ~320 ms
             // behind the written audio end timestamp. Video paces directly to this clock!
             const AUDIO_HW_LATENCY_MS: u64 = 320;
-            let (audio_tx, audio_rx) = mpsc::sync_channel::<(u64, Vec<u8>)>(24);
+            let (audio_tx, audio_rx) = mpsc::sync_channel::<(u64, Vec<u8>)>(64);
             let audio_clock: Arc<Mutex<Option<(u64, Instant)>>> = Arc::new(Mutex::new(None));
             let a_clock = audio_clock.clone();
             let a_cancel = cancel.clone();
@@ -779,6 +783,7 @@ fn run_player(
                 cancel.clone(),
                 free_px.clone(),
                 item_tx,
+                audio_tx,
             );
             let mut av_clock = AvClock::new();
 
@@ -786,7 +791,6 @@ fn run_player(
                 if stop.load(Relaxed) {
                     cancel.store(true, Relaxed);
                     drop(item_rx);
-                    drop(audio_tx);
                     let _ = dec_handle.join();
                     audio_dev = audio_handle.join().ok().flatten();
                     return;
@@ -795,7 +799,6 @@ fn run_player(
                 if sw >= 0 && (sw as usize) < servers.len() {
                     cancel.store(true, Relaxed);
                     drop(item_rx);
-                    drop(audio_tx);
                     let _ = dec_handle.join();
                     audio_dev = audio_handle.join().ok().flatten();
                     start_ms = position_ms.load(Relaxed);
@@ -806,7 +809,6 @@ fn run_player(
                 if sk >= 0 {
                     cancel.store(true, Relaxed);
                     drop(item_rx);
-                    drop(audio_tx);
                     let _ = dec_handle.join();
                     audio_dev = audio_handle.join().ok().flatten();
                     start_ms = sk as u32;
@@ -840,9 +842,6 @@ fn run_player(
                 match item_rx.recv_timeout(Duration::from_millis(25)) {
                     Ok(item) => {
                         let media_ms = item.media_ms;
-                        for pcm in item.audio {
-                            let _ = audio_tx.try_send((media_ms, pcm));
-                        }
                         if let Some(frame) = item.frame {
                             played_any_frame = true;
                             position_ms.store(media_ms as u32, Relaxed);
@@ -913,7 +912,6 @@ fn run_player(
                     }
                     Err(RecvTimeoutError::Timeout) => continue,
                     Err(RecvTimeoutError::Disconnected) => {
-                        drop(audio_tx);
                         let ok = dec_handle.join().unwrap_or(false);
                         audio_dev = audio_handle.join().ok().flatten();
                         if !ok && !played_any_frame {
